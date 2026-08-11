@@ -956,6 +956,99 @@ describe('HttpAssetStore snapshot behavior', () => {
     expect(heads).toBe(2);
   });
 
+  test('a descriptor answer is followed with no deployment headers, and labels from the descriptor', async () => {
+    // Indirect egress for the packaged client: the byte GET asks for a
+    // descriptor, and the signed URL is fetched without any of the
+    // deployment's headers -- automatic redirect following would forward
+    // them to the object store's origin.
+    const seen: Array<{ method: string; url: string; headers: HeadersInit | undefined }> = [];
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      seen.push({ method, url, headers: init?.headers });
+      if (url === 'https://objects.example/signed') {
+        // The object store's answer: the pinned content type, no revision.
+        return new Response(new Blob(['signed-bytes'], { type: 'image/png' }), {
+          status: 200,
+          headers: { 'content-type': 'image/png' },
+        });
+      }
+      if (method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: { 'x-asset-revision': '7', 'content-type': 'image/png' },
+        });
+      }
+      return new Response(JSON.stringify({ url: 'https://objects.example/signed', revision: 7 }), {
+        status: 200,
+        headers: {
+          'content-type': 'application/vnd.openmaic.asset-descriptor+json',
+          'x-asset-revision': '7',
+        },
+      });
+    });
+    const store = new HttpAssetStore({
+      baseUrl: 'https://assets.invalid',
+      fetch,
+      headers: () => ({ 'x-api-key': 'deployment-secret' }),
+    });
+    stores.push(store);
+
+    const url = await store.resolve('asset');
+    expect(url).not.toBeNull();
+    expect(blobForObjectUrl(url!)?.type).toBe('image/png');
+
+    const [byteGet, signedGet] = seen;
+    expect(byteGet?.method).toBe('GET');
+    expect(new Headers(byteGet?.headers).get('accept')).toBe(
+      'application/vnd.openmaic.asset-descriptor+json',
+    );
+    expect(signedGet?.url).toBe('https://objects.example/signed');
+    expect(new Headers(signedGet?.headers).get('x-api-key')).toBeNull();
+    expect(signedGet?.headers).toBeUndefined();
+
+    // The label came from the descriptor: a warm resolve revalidates against
+    // it and keeps the snapshot.
+    const again = await store.resolve('asset');
+    expect(again).toBe(url);
+    expect(seen[seen.length - 1]?.method).toBe('HEAD');
+  });
+
+  test('a malformed egress descriptor fails as MALFORMED_RESPONSE', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => {
+      return new Response(JSON.stringify({ url: 'https://objects.example/signed' }), {
+        status: 200,
+        headers: { 'content-type': 'application/vnd.openmaic.asset-descriptor+json' },
+      });
+    });
+    const store = new HttpAssetStore({ baseUrl: 'https://assets.invalid', fetch });
+    stores.push(store);
+
+    await expect(store.resolve('asset')).rejects.toMatchObject({
+      code: 'MALFORMED_RESPONSE',
+    });
+  });
+
+  test('a media type that merely begins with the descriptor type is served as bytes', async () => {
+    // Only the exact essence identifies a descriptor; a longer type naming a
+    // real payload must not be parsed as one.
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => {
+      return new Response(new Blob(['payload'], { type: 'text/plain' }), {
+        status: 200,
+        headers: {
+          'content-type': 'application/vnd.openmaic.asset-descriptor+json-seq',
+          'x-asset-revision': '4',
+        },
+      });
+    });
+    const store = new HttpAssetStore({ baseUrl: 'https://assets.invalid', fetch });
+    stores.push(store);
+
+    const url = await store.resolve('asset');
+    expect(url).not.toBeNull();
+    expect(blobForObjectUrl(url!)?.type).toBe('application/vnd.openmaic.asset-descriptor+json-seq');
+  });
+
   test('an unclassifiable HEAD falls back to GET and is never treated as a miss', async () => {
     let requests = 0;
     const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
